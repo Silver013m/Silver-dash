@@ -285,10 +285,8 @@ class MainActivity : ComponentActivity() {
             speedSink?.invoke(0f, false, "برای سرعت دقیق، مجوز مکان‌یابی دقیق لازم است")
             return
         }
-        if (!locationManager.isLocationEnabled) {
-            speedSink?.invoke(0f, false, "مکان‌یابی گوشی خاموش است")
-            return
-        }
+        // Some Android vendor builds report isLocationEnabled=false even while
+        // the GPS provider is enabled. Check the actual GPS provider instead.
         if (!locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
             speedSink?.invoke(0f, false, "GPS گوشی در دسترس نیست")
             return
