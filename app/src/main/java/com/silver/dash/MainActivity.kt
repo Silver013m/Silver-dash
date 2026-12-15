@@ -72,6 +72,7 @@ class MainActivity : ComponentActivity() {
     private var staleGpsTask: Runnable? = null
     private var gpsSignalTimeoutTask: Runnable? = null
     private var previousGpsLocation: Location? = null
+    private var filteredGpsSpeedKmh: Float? = null
 
     private val permissionRequest =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
@@ -272,6 +273,7 @@ class MainActivity : ComponentActivity() {
         staleGpsTask?.let { mainHandler.removeCallbacks(it) }
         val task = Runnable {
             previousGpsLocation = null
+            filteredGpsSpeedKmh = null
             speedSink?.invoke(0f, false, "سیگنال GPS قطع شد")
         }
         staleGpsTask = task
@@ -306,31 +308,43 @@ class MainActivity : ComponentActivity() {
 
     private fun handleGpsLocation(location: Location) {
         val ageNanos = SystemClock.elapsedRealtimeNanos() - location.elapsedRealtimeNanos
-        if (ageNanos < 0L || ageNanos > 10_000_000_000L) return
-        if (!location.hasAccuracy() || location.accuracy > 50f) return
+        if (ageNanos < 0L || ageNanos > 5_000_000_000L) return
+        if (!location.hasAccuracy() || location.accuracy > 25f) return
 
         val previous = previousGpsLocation
-        val calculatedSpeed = if (previous != null) {
-            val elapsedSeconds =
-                (location.elapsedRealtimeNanos - previous.elapsedRealtimeNanos) / 1_000_000_000f
-            if (elapsedSeconds in 0.5f..5f) {
-                (previous.distanceTo(location) / elapsedSeconds) * 3.6f
-            } else null
+        // Ignore duplicate/out-of-order samples (the fused and native providers run together).
+        if (previous != null && location.elapsedRealtimeNanos <= previous.elapsedRealtimeNanos) return
+
+        val elapsedSeconds = if (previous != null) {
+            (location.elapsedRealtimeNanos - previous.elapsedRealtimeNanos) / 1_000_000_000f
+        } else 0f
+        val distanceMeters = if (previous != null && elapsedSeconds in 0.7f..4f) {
+            previous.distanceTo(location)
         } else null
 
-        val measuredSpeed = when {
-            location.hasSpeed() &&
-                (!location.hasSpeedAccuracy() || location.speedAccuracyMetersPerSecond <= 6f) ->
-                location.speed * 3.6f
-            calculatedSpeed != null -> calculatedSpeed
-            else -> 0f // A valid position is useful even before the first speed sample.
-        }
+        // Prefer the receiver's Doppler speed only when its reported uncertainty is useful.
+        val receiverSpeed = if (location.hasSpeed() &&
+            location.speed.isFinite() &&
+            (!location.hasSpeedAccuracy() || location.speedAccuracyMetersPerSecond <= 1.5f)
+        ) location.speed * 3.6f else null
+
+        // Position-delta speed is a fallback; discard movement smaller than GPS position noise.
+        val positionSpeed = if (distanceMeters != null && previous != null) {
+            val noiseFloor = maxOf(2.5f, (previous.accuracy + location.accuracy) * 0.35f)
+            if (distanceMeters >= noiseFloor) distanceMeters / elapsedSeconds * 3.6f else null
+        } else null
 
         previousGpsLocation = location
-        if (!measuredSpeed.isFinite() || measuredSpeed < 0f || measuredSpeed > 300f) return
+        val rawSpeed = receiverSpeed ?: positionSpeed ?: filteredGpsSpeedKmh ?: 0f
+        if (!rawSpeed.isFinite() || rawSpeed < 0f || rawSpeed > 240f) return
+
+        // Smooth short GPS spikes without making the needle sluggish.
+        val prior = filteredGpsSpeedKmh
+        val filtered = if (prior == null) rawSpeed else prior + (rawSpeed - prior) * 0.45f
+        filteredGpsSpeedKmh = filtered.coerceIn(0f, 240f)
 
         clearGpsSignalTimeout()
-        speedSink?.invoke(measuredSpeed, true, "GPS دقیق فعال")
+        speedSink?.invoke(filteredGpsSpeedKmh!!, true, "GPS دقیق فعال")
         markGpsStale()
     }
 
@@ -346,6 +360,7 @@ class MainActivity : ComponentActivity() {
         }
 
         previousGpsLocation = null
+        filteredGpsSpeedKmh = null
         clearGpsSignalTimeout()
         speedSink?.invoke(0f, false, "در حال اتصال به موقعیت‌یاب دقیق…")
 
