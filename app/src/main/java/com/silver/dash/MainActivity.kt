@@ -7,6 +7,7 @@ import android.location.LocationListener
 import android.location.LocationManager
 import android.os.Bundle
 import android.os.Looper
+import android.os.Handler
 import android.provider.MediaStore
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -20,6 +21,8 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -53,6 +56,8 @@ class MainActivity:ComponentActivity(){
  private var locationListener:LocationListener?=null
  private var speedSink:((Float,Boolean)->Unit)?=null
  private var refreshLibrary:(()->Unit)?=null
+ private val mainHandler=Handler(Looper.getMainLooper())
+ private var staleGpsTask:Runnable?=null
  private val permissionRequest=registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()){
   startGps();refreshLibrary?.invoke()
  }
@@ -121,28 +126,36 @@ class MainActivity:ComponentActivity(){
   }
  }
  private fun playTrack(t:Track){player.setMediaItem(MediaItem.fromUri(t.uri));player.prepare();player.play()}
+ private fun markGpsStale(){
+  staleGpsTask?.let{mainHandler.removeCallbacks(it)}
+  val task=Runnable{speedSink?.invoke(0f,false)}
+  staleGpsTask=task
+  mainHandler.postDelayed(task,5000L)
+ }
+ private fun clearGpsStale(){staleGpsTask?.let{mainHandler.removeCallbacks(it)};staleGpsTask=null}
  private fun startGps(){
   val fine=ContextCompat.checkSelfPermission(this,Manifest.permission.ACCESS_FINE_LOCATION)==PackageManager.PERMISSION_GRANTED
   val coarse=ContextCompat.checkSelfPermission(this,Manifest.permission.ACCESS_COARSE_LOCATION)==PackageManager.PERMISSION_GRANTED
-  if(!fine&&!coarse){speedSink?.invoke(0f,false);return}
+  if(!fine&&!coarse){clearGpsStale();speedSink?.invoke(0f,false);return}
   stopGps()
   val provider=when{
    fine&&locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)->LocationManager.GPS_PROVIDER
    locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER)->LocationManager.NETWORK_PROVIDER
-   else->{speedSink?.invoke(0f,false);return}
+   else->{clearGpsStale();speedSink?.invoke(0f,false);return}
   }
   val callback=object:LocationListener{
    override fun onLocationChanged(location:Location){
     val kmh=if(location.hasSpeed())(location.speed*3.6f).coerceAtLeast(0f)else 0f
-    speedSink?.invoke(kmh,location.provider==LocationManager.GPS_PROVIDER)
+    speedSink?.invoke(kmh,true)
+    markGpsStale()
    }
   }
   locationListener=callback
   try{locationManager.requestLocationUpdates(provider,500L,0.5f,callback,Looper.getMainLooper())}
-  catch(_:SecurityException){speedSink?.invoke(0f,false)}
-  catch(_:IllegalArgumentException){speedSink?.invoke(0f,false)}
+  catch(_:SecurityException){clearGpsStale();speedSink?.invoke(0f,false)}
+  catch(_:IllegalArgumentException){clearGpsStale();speedSink?.invoke(0f,false)}
  }
- private fun stopGps(){locationListener?.let{try{locationManager.removeUpdates(it)}catch(_:SecurityException){}};locationListener=null}
+ private fun stopGps(){clearGpsStale();locationListener?.let{try{locationManager.removeUpdates(it)}catch(_:SecurityException){}};locationListener=null}
  private fun scanTracks():List<Track>{
   val permission=if(android.os.Build.VERSION.SDK_INT>=33)Manifest.permission.READ_MEDIA_AUDIO else Manifest.permission.READ_EXTERNAL_STORAGE
   if(ContextCompat.checkSelfPermission(this,permission)!=PackageManager.PERMISSION_GRANTED)return emptyList()
@@ -167,13 +180,14 @@ class MainActivity:ComponentActivity(){
 
 @Composable
 private fun AnalogGauge(speed:Float){
+ val smoothSpeed by animateFloatAsState(targetValue=speed, animationSpec=tween(durationMillis=350), label="speed")
  Box(Modifier.fillMaxSize(),contentAlignment=Alignment.Center){
   Canvas(Modifier.fillMaxSize()){
    val d=minOf(size.width,size.height)*0.88f
    val topLeft=Offset((size.width-d)/2f,(size.height-d)/2f)
    val arcSize=Size(d,d);val center=Offset(size.width/2f,size.height/2f);val radius=d*0.40f
    drawArc(Cyan.copy(alpha=.13f),135f,270f,false,topLeft,arcSize,style=Stroke(14f,cap=StrokeCap.Round))
-   drawArc(Cyan,135f,speed.coerceIn(0f,240f)/240f*270f,false,topLeft,arcSize,style=Stroke(14f,cap=StrokeCap.Round))
+   drawArc(Cyan,135f,smoothSpeed.coerceIn(0f,240f)/240f*270f,false,topLeft,arcSize,style=Stroke(14f,cap=StrokeCap.Round))
    for(i in 0..24){
     val a=Math.toRadians(135.0+i*11.25)
     val outer=Offset(center.x+cos(a).toFloat()*radius,center.y+sin(a).toFloat()*radius)
@@ -182,13 +196,13 @@ private fun AnalogGauge(speed:Float){
     drawLine(if(i%2==0)Silver else Muted,inner,outer,if(i%2==0)2.5f else 1.3f,StrokeCap.Round)
     if(i%4==0)drawContext.canvas.nativeCanvas.drawText((i*10).toString(),center.x+cos(a).toFloat()*(radius-34f),center.y+sin(a).toFloat()*(radius-34f)+5f,android.graphics.Paint().apply{color=android.graphics.Color.LTGRAY;textSize=20f;textAlign=android.graphics.Paint.Align.CENTER;isAntiAlias=true})
    }
-   val needle=Math.toRadians(135.0+speed.coerceIn(0f,240f)/240.0*270.0)
+   val needle=Math.toRadians(135.0+smoothSpeed.coerceIn(0f,240f)/240.0*270.0)
    val end=Offset(center.x+cos(needle).toFloat()*radius*.78f,center.y+sin(needle).toFloat()*radius*.78f)
    drawLine(Color(0xFFFF5964),center,end,4.5f,StrokeCap.Round);drawCircle(Silver,8f,center)
   }
   Column(horizontalAlignment=Alignment.CenterHorizontally){
    Spacer(Modifier.height(32.dp))
-   Text(speed.toInt().toString().padStart(3,'0'),color=Silver,fontSize=40.sp,fontWeight=FontWeight.Light)
+   Text(smoothSpeed.toInt().toString().padStart(3,'0'),color=Silver,fontSize=40.sp,fontWeight=FontWeight.Light)
    Text("KM/H",color=Cyan,fontSize=11.sp,letterSpacing=3.sp)
   }
  }
