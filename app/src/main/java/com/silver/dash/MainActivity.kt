@@ -285,12 +285,10 @@ class MainActivity : ComponentActivity() {
             speedSink?.invoke(0f, false, "برای سرعت دقیق، مجوز مکان‌یابی دقیق لازم است")
             return
         }
-        // Some Android vendor builds report isLocationEnabled=false even while
-        // the GPS provider is enabled. Check the actual GPS provider instead.
-        if (!locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
-            speedSink?.invoke(0f, false, "GPS گوشی در دسترس نیست")
-            return
-        }
+        // Do not pre-check isProviderEnabled here. Some vendor ROMs (including
+        // customized Android builds) can report provider state incorrectly.
+        // Register the GPS listener and let Android deliver provider callbacks
+        // or a real location fix; registration errors are handled below.
 
         val listener = object : LocationListener {
             override fun onLocationChanged(location: Location) {
@@ -331,7 +329,7 @@ class MainActivity : ComponentActivity() {
                 if (provider == LocationManager.GPS_PROVIDER) {
                     previousGpsLocation = null
                     clearGpsStale()
-                    speedSink?.invoke(0f, false, "GPS گوشی خاموش شد")
+                    speedSink?.invoke(0f, false, "GPS خاموش است؛ مکان‌یابی را روشن کنید")
                 }
             }
 
