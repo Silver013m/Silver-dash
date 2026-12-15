@@ -2,6 +2,7 @@ package com.silver.dash
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.content.ComponentName
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
@@ -39,7 +40,9 @@ import androidx.core.content.ContextCompat
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
-import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionToken
+import com.google.common.util.concurrent.ListenableFuture
 import kotlin.math.cos
 import kotlin.math.sin
 
@@ -51,7 +54,8 @@ private val Muted=Color(0xFF8293A5)
 private data class Track(val title:String,val artist:String,val uri:String)
 
 class MainActivity:ComponentActivity(){
- private lateinit var player:ExoPlayer
+ private var player:MediaController?=null
+ private var controllerFuture:ListenableFuture<MediaController>?=null
  private lateinit var locationManager:LocationManager
  private var locationListener:LocationListener?=null
  private var speedSink:((Float,Boolean)->Unit)?=null
@@ -64,9 +68,9 @@ class MainActivity:ComponentActivity(){
  override fun onCreate(savedInstanceState:Bundle?){
   super.onCreate(savedInstanceState)
   locationManager=getSystemService(LOCATION_SERVICE) as LocationManager
-  player=ExoPlayer.Builder(this).build().apply{
-   setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(),true)
-   setHandleAudioBecomingNoisy(true)
+  val sessionToken=SessionToken(this,ComponentName(this,PlaybackService::class.java))
+  controllerFuture=MediaController.Builder(this,sessionToken).buildAsync().also{future->
+   future.addListener({try{player=future.get()}catch(_:Exception){}},mainExecutor)
   }
   setContent{
    var speed by remember{mutableFloatStateOf(0f)}
@@ -114,8 +118,8 @@ class MainActivity:ComponentActivity(){
       Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.Center,verticalAlignment=Alignment.CenterVertically){
        TextButton(onClick={if(tracks.isNotEmpty()){selected=if(selected<=0)tracks.lastIndex else selected-1;playTrack(tracks[selected]);playing=true}}){Text("PREV",color=Cyan)}
        Button(onClick={
-        if(player.isPlaying){player.pause();playing=false}
-        else if(selected>=0){player.play();playing=true}
+        if(player?.isPlaying==true){player?.pause();playing=false}
+        else if(selected>=0){player?.play();playing=true}
         else if(tracks.isNotEmpty()){selected=0;playTrack(tracks[0]);playing=true}
        },colors=ButtonDefaults.buttonColors(containerColor=Cyan)){Text(if(playing)"PAUSE" else "PLAY",color=Bg,fontWeight=FontWeight.Bold)}
        TextButton(onClick={if(tracks.isNotEmpty()){selected=if(selected<0)0 else(selected+1)%tracks.size;playTrack(tracks[selected]);playing=true}}){Text("NEXT",color=Cyan)}
@@ -125,7 +129,7 @@ class MainActivity:ComponentActivity(){
    }
   }
  }
- private fun playTrack(t:Track){player.setMediaItem(MediaItem.fromUri(t.uri));player.prepare();player.play()}
+ private fun playTrack(t:Track){player?.setMediaItem(MediaItem.fromUri(t.uri));player?.prepare();player?.play()}
  private fun markGpsStale(){
   staleGpsTask?.let{mainHandler.removeCallbacks(it)}
   val task=Runnable{speedSink?.invoke(0f,false)}
@@ -175,7 +179,7 @@ class MainActivity:ComponentActivity(){
  }
  override fun onResume(){super.onResume();if(::locationManager.isInitialized)startGps()}
  override fun onPause(){stopGps();super.onPause()}
- override fun onDestroy(){stopGps();speedSink=null;refreshLibrary=null;if(::player.isInitialized)player.release();super.onDestroy()}
+ override fun onDestroy(){stopGps();speedSink=null;refreshLibrary=null;controllerFuture?.let{MediaController.releaseFuture(it)};player=null;super.onDestroy()}
 }
 
 @Composable
