@@ -43,6 +43,11 @@ import androidx.media3.common.MediaItem
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
+import com.google.android.gms.location.LocationCallback
+import com.google.android.gms.location.LocationRequest
+import com.google.android.gms.location.LocationResult
+import com.google.android.gms.location.LocationServices
+import com.google.android.gms.location.Priority
 import kotlin.math.cos
 import kotlin.math.sin
 
@@ -59,6 +64,8 @@ class MainActivity : ComponentActivity() {
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private lateinit var locationManager: LocationManager
     private var locationListener: LocationListener? = null
+    private var fusedLocationCallback: LocationCallback? = null
+    private val fusedLocationClient by lazy { LocationServices.getFusedLocationProviderClient(this) }
     private var speedSink: ((Float, Boolean, String) -> Unit)? = null
     private var refreshLibrary: (() -> Unit)? = null
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -297,6 +304,36 @@ class MainActivity : ComponentActivity() {
         return "بدون موقعیت معتبر | مجوز دقیق: ${if (fineGranted) "بله" else "خیر"} | سخت‌افزار GPS: ${if (hasGpsFeature) "بله" else "خیر"} | GPS موجود: ${if (gpsListed) "بله" else "خیر"} | GPS روشن: ${if (gpsEnabled) "بله" else "خیر"} | فعال‌ها: $enabledProviders | سرویس‌ها: $allProviders"
     }
 
+    private fun handleGpsLocation(location: Location) {
+        val ageNanos = SystemClock.elapsedRealtimeNanos() - location.elapsedRealtimeNanos
+        if (ageNanos < 0L || ageNanos > 10_000_000_000L) return
+        if (!location.hasAccuracy() || location.accuracy > 50f) return
+
+        val previous = previousGpsLocation
+        val calculatedSpeed = if (previous != null) {
+            val elapsedSeconds =
+                (location.elapsedRealtimeNanos - previous.elapsedRealtimeNanos) / 1_000_000_000f
+            if (elapsedSeconds in 0.5f..5f) {
+                (previous.distanceTo(location) / elapsedSeconds) * 3.6f
+            } else null
+        } else null
+
+        val measuredSpeed = when {
+            location.hasSpeed() &&
+                (!location.hasSpeedAccuracy() || location.speedAccuracyMetersPerSecond <= 6f) ->
+                location.speed * 3.6f
+            calculatedSpeed != null -> calculatedSpeed
+            else -> 0f // A valid position is useful even before the first speed sample.
+        }
+
+        previousGpsLocation = location
+        if (!measuredSpeed.isFinite() || measuredSpeed < 0f || measuredSpeed > 300f) return
+
+        clearGpsSignalTimeout()
+        speedSink?.invoke(measuredSpeed, true, "GPS دقیق فعال")
+        markGpsStale()
+    }
+
     private fun startGps() {
         val fine = ContextCompat.checkSelfPermission(
             this, Manifest.permission.ACCESS_FINE_LOCATION
@@ -307,91 +344,48 @@ class MainActivity : ComponentActivity() {
             speedSink?.invoke(0f, false, "برای سرعت دقیق، مجوز مکان‌یابی دقیق لازم است")
             return
         }
-        // Do not pre-check isProviderEnabled here. Some vendor ROMs (including
-        // customized Android builds) can report provider state incorrectly.
-        // Register the GPS listener and let Android deliver provider callbacks
-        // or a real location fix; registration errors are handled below.
 
-        val listener = object : LocationListener {
-            override fun onLocationChanged(location: Location) {
-                val ageNanos = SystemClock.elapsedRealtimeNanos() - location.elapsedRealtimeNanos
-                if (ageNanos < 0L || ageNanos > 10_000_000_000L) return
-                if (!location.hasAccuracy() || location.accuracy > 50f) return
-
-                val previous = previousGpsLocation
-                val calculatedSpeed = if (previous != null) {
-                    val elapsedSeconds =
-                        (location.elapsedRealtimeNanos - previous.elapsedRealtimeNanos) / 1_000_000_000f
-                    if (elapsedSeconds in 0.5f..5f) {
-                        val distance = previous.distanceTo(location)
-                        (distance / elapsedSeconds) * 3.6f
-                    } else null
-                } else null
-
-                val speedKmh = when {
-                    location.hasSpeed() &&
-                        (!location.hasSpeedAccuracy() || location.speedAccuracyMetersPerSecond <= 6f) ->
-                        location.speed * 3.6f
-                    calculatedSpeed != null -> calculatedSpeed
-                    else -> null
-                }
-
-                // Reject physically implausible jumps instead of moving the gauge wildly.
-                if (speedKmh == null || !speedKmh.isFinite() || speedKmh < 0f || speedKmh > 300f) {
-                    previousGpsLocation = location
-                    return
-                }
-
-                previousGpsLocation = location
-                clearGpsSignalTimeout()
-                speedSink?.invoke(speedKmh, true, "GPS دقیق فعال")
-                markGpsStale()
-            }
-
-            override fun onProviderDisabled(provider: String) {
-                if (provider == LocationManager.GPS_PROVIDER) {
-                    previousGpsLocation = null
-                    clearGpsStale()
-                    speedSink?.invoke(0f, false, "GPS خاموش است؛ مکان‌یابی را روشن کنید")
-                }
-            }
-
-            override fun onProviderEnabled(provider: String) {
-                if (provider == LocationManager.GPS_PROVIDER) {
-                    speedSink?.invoke(0f, false, "در انتظار دریافت سیگنال GPS…")
-                }
-            }
-        }
-
-        locationListener = listener
         previousGpsLocation = null
         clearGpsSignalTimeout()
-        speedSink?.invoke(0f, false, "در انتظار دریافت سیگنال GPS…")
+        speedSink?.invoke(0f, false, "در حال اتصال به موقعیت‌یاب دقیق…")
+
+        val callback = object : LocationCallback() {
+            override fun onLocationResult(result: LocationResult) {
+                result.lastLocation?.let { handleGpsLocation(it) }
+            }
+        }
+        fusedLocationCallback = callback
+
         try {
-            // Deliberately use GPS_PROVIDER only: network location is not accurate enough
-            // for a vehicle speedometer and cached fixes are never presented as live speed.
-            locationManager.requestLocationUpdates(
-                LocationManager.GPS_PROVIDER,
-                1000L,
-                0f,
-                listener,
-                Looper.getMainLooper()
-            )
-            // If no acceptable fix arrives, expose device/provider diagnostics instead
-            // of leaving the user with an indefinite generic waiting message.
+            val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 1000L)
+                .setMinUpdateIntervalMillis(500L)
+                .setWaitForAccurateLocation(false)
+                .build()
+
+            fusedLocationClient.requestLocationUpdates(
+                request, callback, Looper.getMainLooper()
+            ).addOnFailureListener { error ->
+                if (fusedLocationCallback === callback) {
+                    speedSink?.invoke(
+                        0f, false,
+                        "سرویس مکان‌یابی در دسترس نیست: ${error.localizedMessage ?: "خطای نامشخص"}"
+                    )
+                }
+            }
+
             val timeout = Runnable {
-                if (locationListener === listener && speedSink != null) {
+                if (fusedLocationCallback === callback && speedSink != null) {
                     speedSink?.invoke(0f, false, gpsDiagnosticStatus())
                 }
             }
             gpsSignalTimeoutTask = timeout
-            mainHandler.postDelayed(timeout, 15000L)
+            mainHandler.postDelayed(timeout, 20000L)
         } catch (_: SecurityException) {
-            clearGpsStale()
+            fusedLocationCallback = null
             speedSink?.invoke(0f, false, "مجوز مکان‌یابی دقیق کافی نیست")
-        } catch (_: IllegalArgumentException) {
-            clearGpsStale()
-            speedSink?.invoke(0f, false, "سرویس GPS در دسترس نیست")
+        } catch (_: Exception) {
+            fusedLocationCallback = null
+            speedSink?.invoke(0f, false, "اتصال به سرویس مکان‌یابی ناموفق بود")
         }
     }
 
@@ -399,6 +393,12 @@ class MainActivity : ComponentActivity() {
         clearGpsStale()
         clearGpsSignalTimeout()
         previousGpsLocation = null
+
+        fusedLocationCallback?.let { callback ->
+            try { fusedLocationClient.removeLocationUpdates(callback) } catch (_: Exception) { }
+        }
+        fusedLocationCallback = null
+
         locationListener?.let {
             try { locationManager.removeUpdates(it) } catch (_: SecurityException) { }
         }
