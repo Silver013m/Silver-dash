@@ -11,7 +11,7 @@ android {
     kotlinOptions { jvmTarget = "17" }
     namespace = "com.silver.dash"
     compileSdk = 35
-    defaultConfig { applicationId = "com.silver.dash"; minSdk = 26; targetSdk = 35; versionCode = 6; versionName = "0.1.5" }
+    defaultConfig { applicationId = "com.silver.dash"; minSdk = 26; targetSdk = 35; versionCode = 7; versionName = "0.1.6" }
     buildFeatures { compose = true }
 }
 dependencies {
