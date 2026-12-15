@@ -318,15 +318,26 @@ class MainActivity : ComponentActivity() {
 
         // Never infer vehicle speed from coordinate drift: stationary GPS fixes wander.
         // Use receiver Doppler speed only when its uncertainty is sufficiently low.
-        val speedAccuracy = if (location.hasSpeedAccuracy()) location.speedAccuracyMetersPerSecond else Float.POSITIVE_INFINITY
-        val candidate = if (location.hasSpeed() && location.speed.isFinite() && speedAccuracy <= 0.8f) location.speed * 3.6f else null
+        val hasSpeedAccuracy = location.hasSpeedAccuracy()
+        val speedAccuracy = if (hasSpeedAccuracy) location.speedAccuracyMetersPerSecond else Float.NaN
+        val candidate = if (
+            location.hasSpeed() && location.speed.isFinite() &&
+            (!hasSpeedAccuracy || speedAccuracy <= 1.5f)
+        ) location.speed * 3.6f else null
 
+        // A small dead band prevents stationary GNSS jitter from appearing as motion.
+        val stationaryThreshold = 3.0f
+        val requiredMovingSamples = if (hasSpeedAccuracy) 2 else 3
         val outputSpeed = when {
             candidate == null -> { movingSpeedSamples = 0; 0f }
-            candidate <= 2.5f -> { movingSpeedSamples = 0; filteredGpsSpeedKmh = 0f; 0f }
+            candidate <= stationaryThreshold -> {
+                movingSpeedSamples = 0
+                filteredGpsSpeedKmh = 0f
+                0f
+            }
             else -> {
                 movingSpeedSamples += 1
-                if (movingSpeedSamples < 2) filteredGpsSpeedKmh ?: 0f
+                if (movingSpeedSamples < requiredMovingSamples) filteredGpsSpeedKmh ?: 0f
                 else {
                     val prior = filteredGpsSpeedKmh ?: candidate
                     (prior + (candidate - prior) * 0.55f).coerceIn(0f, 240f)
