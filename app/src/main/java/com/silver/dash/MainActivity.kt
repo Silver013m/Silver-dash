@@ -9,6 +9,7 @@ import android.location.LocationManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.MediaStore
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -62,6 +63,7 @@ class MainActivity : ComponentActivity() {
     private var refreshLibrary: (() -> Unit)? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private var staleGpsTask: Runnable? = null
+    private var previousGpsLocation: Location? = null
 
     private val permissionRequest =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
@@ -260,9 +262,12 @@ class MainActivity : ComponentActivity() {
 
     private fun markGpsStale() {
         staleGpsTask?.let { mainHandler.removeCallbacks(it) }
-        val task = Runnable { speedSink?.invoke(0f, false, "سیگنال GPS قطع شد") }
+        val task = Runnable {
+            previousGpsLocation = null
+            speedSink?.invoke(0f, false, "سیگنال GPS قطع شد")
+        }
         staleGpsTask = task
-        mainHandler.postDelayed(task, 5000L)
+        mainHandler.postDelayed(task, 6000L)
     }
 
     private fun clearGpsStale() {
@@ -271,53 +276,102 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startGps() {
-        val fine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
-        val coarse = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
-        if (!fine && !coarse) {
-            clearGpsStale(); speedSink?.invoke(0f, false, "مجوز مکان‌یابی داده نشده"); return
-        }
+        val fine = ContextCompat.checkSelfPermission(
+            this, Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+
         stopGps()
+        if (!fine) {
+            speedSink?.invoke(0f, false, "برای سرعت دقیق، مجوز مکان‌یابی دقیق لازم است")
+            return
+        }
         if (!locationManager.isLocationEnabled) {
-            clearGpsStale(); speedSink?.invoke(0f, false, "مکان‌یابی گوشی خاموش است"); return
+            speedSink?.invoke(0f, false, "مکان‌یابی گوشی خاموش است")
+            return
         }
-        val provider = when {
-            fine && locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER) -> LocationManager.GPS_PROVIDER
-            locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER) -> LocationManager.NETWORK_PROVIDER
-            else -> { clearGpsStale(); speedSink?.invoke(0f, false, "هیچ ارائه‌دهنده مکانی فعال نیست"); return }
+        if (!locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+            speedSink?.invoke(0f, false, "GPS گوشی در دسترس نیست")
+            return
         }
+
         val listener = object : LocationListener {
             override fun onLocationChanged(location: Location) {
-                val kmh = if (location.hasSpeed()) (location.speed * 3.6f).coerceAtLeast(0f) else 0f
-                speedSink?.invoke(kmh, true, if (provider == LocationManager.GPS_PROVIDER) "GPS فعال" else "مکان‌یابی شبکه فعال")
+                val ageNanos = SystemClock.elapsedRealtimeNanos() - location.elapsedRealtimeNanos
+                if (ageNanos < 0L || ageNanos > 10_000_000_000L) return
+                if (!location.hasAccuracy() || location.accuracy > 50f) return
+
+                val previous = previousGpsLocation
+                val calculatedSpeed = if (previous != null) {
+                    val elapsedSeconds =
+                        (location.elapsedRealtimeNanos - previous.elapsedRealtimeNanos) / 1_000_000_000f
+                    if (elapsedSeconds in 0.5f..5f) {
+                        val distance = previous.distanceTo(location)
+                        (distance / elapsedSeconds) * 3.6f
+                    } else null
+                } else null
+
+                val speedKmh = when {
+                    location.hasSpeed() &&
+                        (!location.hasSpeedAccuracy() || location.speedAccuracyMetersPerSecond <= 6f) ->
+                        location.speed * 3.6f
+                    calculatedSpeed != null -> calculatedSpeed
+                    else -> null
+                }
+
+                // Reject physically implausible jumps instead of moving the gauge wildly.
+                if (speedKmh == null || !speedKmh.isFinite() || speedKmh < 0f || speedKmh > 300f) {
+                    previousGpsLocation = location
+                    return
+                }
+
+                previousGpsLocation = location
+                speedSink?.invoke(speedKmh, true, "GPS دقیق فعال")
                 markGpsStale()
             }
-        }
-        locationListener = listener
-        try {
-            speedSink?.invoke(0f, false, "در انتظار دریافت سیگنال…")
-            // Show a recent fix immediately while waiting for a fresh GPS fix.
-            try {
-                @Suppress("MissingPermission")
-                val last = locationManager.getLastKnownLocation(provider)
-                if (last != null) {
-                    val ageMs = (System.currentTimeMillis() - last.time).coerceAtLeast(0L)
-                    if (ageMs <= 30_000L) {
-                        val lastSpeed = if (last.hasSpeed()) (last.speed * 3.6f).coerceAtLeast(0f) else 0f
-                        speedSink?.invoke(lastSpeed, true, "آخرین موقعیت؛ در انتظار به‌روزرسانی")
-                    }
+
+            override fun onProviderDisabled(provider: String) {
+                if (provider == LocationManager.GPS_PROVIDER) {
+                    previousGpsLocation = null
+                    clearGpsStale()
+                    speedSink?.invoke(0f, false, "GPS گوشی خاموش شد")
                 }
-            } catch (_: SecurityException) { }
-            locationManager.requestLocationUpdates(provider, 1000L, 0f, listener, Looper.getMainLooper())
+            }
+
+            override fun onProviderEnabled(provider: String) {
+                if (provider == LocationManager.GPS_PROVIDER) {
+                    speedSink?.invoke(0f, false, "در انتظار دریافت سیگنال GPS…")
+                }
+            }
+        }
+
+        locationListener = listener
+        previousGpsLocation = null
+        speedSink?.invoke(0f, false, "در انتظار دریافت سیگنال GPS…")
+        try {
+            // Deliberately use GPS_PROVIDER only: network location is not accurate enough
+            // for a vehicle speedometer and cached fixes are never presented as live speed.
+            locationManager.requestLocationUpdates(
+                LocationManager.GPS_PROVIDER,
+                1000L,
+                0f,
+                listener,
+                Looper.getMainLooper()
+            )
         } catch (_: SecurityException) {
-            clearGpsStale(); speedSink?.invoke(0f, false, "مجوز مکان‌یابی کافی نیست")
+            clearGpsStale()
+            speedSink?.invoke(0f, false, "مجوز مکان‌یابی دقیق کافی نیست")
         } catch (_: IllegalArgumentException) {
-            clearGpsStale(); speedSink?.invoke(0f, false, "سرویس مکان‌یابی در دسترس نیست")
+            clearGpsStale()
+            speedSink?.invoke(0f, false, "سرویس GPS در دسترس نیست")
         }
     }
 
     private fun stopGps() {
         clearGpsStale()
-        locationListener?.let { try { locationManager.removeUpdates(it) } catch (_: SecurityException) { } }
+        previousGpsLocation = null
+        locationListener?.let {
+            try { locationManager.removeUpdates(it) } catch (_: SecurityException) { }
+        }
         locationListener = null
     }
 
