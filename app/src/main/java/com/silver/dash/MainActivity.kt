@@ -322,7 +322,7 @@ class MainActivity : ComponentActivity() {
         val speedAccuracy = if (hasSpeedAccuracy) location.speedAccuracyMetersPerSecond else Float.NaN
         val candidate = if (
             location.hasSpeed() && location.speed.isFinite() &&
-            (!hasSpeedAccuracy || speedAccuracy <= 1.5f)
+            (!hasSpeedAccuracy || speedAccuracy <= 4.0f)
         ) location.speed * 3.6f else null
 
         // A small dead band prevents stationary GNSS jitter from appearing as motion.
