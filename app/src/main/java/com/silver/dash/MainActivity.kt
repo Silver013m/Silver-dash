@@ -58,7 +58,7 @@ class MainActivity : ComponentActivity() {
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private lateinit var locationManager: LocationManager
     private var locationListener: LocationListener? = null
-    private var speedSink: ((Float, Boolean) -> Unit)? = null
+    private var speedSink: ((Float, Boolean, String) -> Unit)? = null
     private var refreshLibrary: (() -> Unit)? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private var staleGpsTask: Runnable? = null
@@ -84,13 +84,14 @@ class MainActivity : ComponentActivity() {
         setContent {
             var speed by remember { mutableFloatStateOf(0f) }
             var gpsLive by remember { mutableStateOf(false) }
+            var gpsStatus by remember { mutableStateOf("در حال راه‌اندازی GPS…") }
             var tracks by remember { mutableStateOf(emptyList<Track>()) }
             var selected by remember { mutableIntStateOf(-1) }
             var playing by remember { mutableStateOf(false) }
             var pickerOpen by remember { mutableStateOf(false) }
             var libraryMessage by remember { mutableStateOf("در حال جست‌وجوی موسیقی…") }
 
-            speedSink = { value, live -> speed = value; gpsLive = live }
+            speedSink = { value, live, status -> speed = value; gpsLive = live; gpsStatus = status }
             refreshLibrary = {
                 tracks = scanTracks()
                 libraryMessage = if (tracks.isEmpty()) "فایلی برای پخش پیدا نشد" else ""
@@ -141,8 +142,8 @@ class MainActivity : ComponentActivity() {
                             ) {
                                 Text("SILVER DASH", color = White, fontSize = 12.sp,
                                     fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
-                                Text(if (gpsLive) "GPS ●" else "GPS ○",
-                                    color = if (gpsLive) Blue else Gray, fontSize = 11.sp)
+                                Text(if (gpsLive) "GPS فعال" else gpsStatus,
+                                    color = if (gpsLive) Blue else Gray, fontSize = 10.sp, maxLines = 1)
                             }
                             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                                 Classic405Gauge(speed)
@@ -259,7 +260,7 @@ class MainActivity : ComponentActivity() {
 
     private fun markGpsStale() {
         staleGpsTask?.let { mainHandler.removeCallbacks(it) }
-        val task = Runnable { speedSink?.invoke(0f, false) }
+        val task = Runnable { speedSink?.invoke(0f, false, "سیگنال GPS قطع شد") }
         staleGpsTask = task
         mainHandler.postDelayed(task, 5000L)
     }
@@ -273,28 +274,44 @@ class MainActivity : ComponentActivity() {
         val fine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
         val coarse = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
         if (!fine && !coarse) {
-            clearGpsStale(); speedSink?.invoke(0f, false); return
+            clearGpsStale(); speedSink?.invoke(0f, false, "مجوز مکان‌یابی داده نشده"); return
         }
         stopGps()
+        if (!locationManager.isLocationEnabled) {
+            clearGpsStale(); speedSink?.invoke(0f, false, "مکان‌یابی گوشی خاموش است"); return
+        }
         val provider = when {
             fine && locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER) -> LocationManager.GPS_PROVIDER
             locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER) -> LocationManager.NETWORK_PROVIDER
-            else -> { clearGpsStale(); speedSink?.invoke(0f, false); return }
+            else -> { clearGpsStale(); speedSink?.invoke(0f, false, "هیچ ارائه‌دهنده مکانی فعال نیست"); return }
         }
         val listener = object : LocationListener {
             override fun onLocationChanged(location: Location) {
                 val kmh = if (location.hasSpeed()) (location.speed * 3.6f).coerceAtLeast(0f) else 0f
-                speedSink?.invoke(kmh, true)
+                speedSink?.invoke(kmh, true, if (provider == LocationManager.GPS_PROVIDER) "GPS فعال" else "مکان‌یابی شبکه فعال")
                 markGpsStale()
             }
         }
         locationListener = listener
         try {
-            locationManager.requestLocationUpdates(provider, 500L, 0.5f, listener, Looper.getMainLooper())
+            // Show the most recent fix immediately while waiting for a fresh GPS fix.
+            try {
+                @Suppress("MissingPermission")
+                val last = locationManager.getLastKnownLocation(provider)
+                if (last != null) {
+                    val ageMs = (System.currentTimeMillis() - last.time).coerceAtLeast(0L)
+                    if (ageMs <= 30_000L) {
+                        val lastSpeed = if (last.hasSpeed()) (last.speed * 3.6f).coerceAtLeast(0f) else 0f
+                        speedSink?.invoke(lastSpeed, true, "آخرین موقعیت؛ در انتظار به‌روزرسانی")
+                    }
+                }
+            } catch (_: SecurityException) { }
+            speedSink?.invoke(0f, false, "در انتظار دریافت سیگنال…")
+            locationManager.requestLocationUpdates(provider, 1000L, 0f, listener, Looper.getMainLooper())
         } catch (_: SecurityException) {
-            clearGpsStale(); speedSink?.invoke(0f, false)
+            clearGpsStale(); speedSink?.invoke(0f, false, "مجوز مکان‌یابی کافی نیست")
         } catch (_: IllegalArgumentException) {
-            clearGpsStale(); speedSink?.invoke(0f, false)
+            clearGpsStale(); speedSink?.invoke(0f, false, "سرویس مکان‌یابی در دسترس نیست")
         }
     }
 
