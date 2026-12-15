@@ -294,7 +294,8 @@ class MainActivity : ComponentActivity() {
         }
         locationListener = listener
         try {
-            // Show the most recent fix immediately while waiting for a fresh GPS fix.
+            speedSink?.invoke(0f, false, "در انتظار دریافت سیگنال…")
+            // Show a recent fix immediately while waiting for a fresh GPS fix.
             try {
                 @Suppress("MissingPermission")
                 val last = locationManager.getLastKnownLocation(provider)
@@ -306,7 +307,6 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             } catch (_: SecurityException) { }
-            speedSink?.invoke(0f, false, "در انتظار دریافت سیگنال…")
             locationManager.requestLocationUpdates(provider, 1000L, 0f, listener, Looper.getMainLooper())
         } catch (_: SecurityException) {
             clearGpsStale(); speedSink?.invoke(0f, false, "مجوز مکان‌یابی کافی نیست")
