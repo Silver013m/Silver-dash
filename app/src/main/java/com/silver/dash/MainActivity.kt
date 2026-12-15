@@ -63,6 +63,7 @@ class MainActivity : ComponentActivity() {
     private var refreshLibrary: (() -> Unit)? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private var staleGpsTask: Runnable? = null
+    private var gpsSignalTimeoutTask: Runnable? = null
     private var previousGpsLocation: Location? = null
 
     private val permissionRequest =
@@ -275,6 +276,27 @@ class MainActivity : ComponentActivity() {
         staleGpsTask = null
     }
 
+    private fun clearGpsSignalTimeout() {
+        gpsSignalTimeoutTask?.let { mainHandler.removeCallbacks(it) }
+        gpsSignalTimeoutTask = null
+    }
+
+    private fun gpsDiagnosticStatus(): String {
+        val fineGranted = ContextCompat.checkSelfPermission(
+            this, Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        val hasGpsFeature = packageManager.hasSystemFeature(PackageManager.FEATURE_LOCATION_GPS)
+        val allProviders = try { locationManager.allProviders?.joinToString(",") ?: "نامشخص" }
+            catch (_: Exception) { "خطا" }
+        val enabledProviders = try { locationManager.getProviders(true).joinToString(",") }
+            catch (_: Exception) { "خطا" }
+        val gpsListed = try { locationManager.allProviders?.contains(LocationManager.GPS_PROVIDER) == true }
+            catch (_: Exception) { false }
+        val gpsEnabled = try { locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER) }
+            catch (_: Exception) { false }
+        return "بدون موقعیت معتبر | مجوز دقیق: ${if (fineGranted) "بله" else "خیر"} | سخت‌افزار GPS: ${if (hasGpsFeature) "بله" else "خیر"} | GPS موجود: ${if (gpsListed) "بله" else "خیر"} | GPS روشن: ${if (gpsEnabled) "بله" else "خیر"} | فعال‌ها: $enabledProviders | سرویس‌ها: $allProviders"
+    }
+
     private fun startGps() {
         val fine = ContextCompat.checkSelfPermission(
             this, Manifest.permission.ACCESS_FINE_LOCATION
@@ -321,6 +343,7 @@ class MainActivity : ComponentActivity() {
                 }
 
                 previousGpsLocation = location
+                clearGpsSignalTimeout()
                 speedSink?.invoke(speedKmh, true, "GPS دقیق فعال")
                 markGpsStale()
             }
@@ -342,6 +365,7 @@ class MainActivity : ComponentActivity() {
 
         locationListener = listener
         previousGpsLocation = null
+        clearGpsSignalTimeout()
         speedSink?.invoke(0f, false, "در انتظار دریافت سیگنال GPS…")
         try {
             // Deliberately use GPS_PROVIDER only: network location is not accurate enough
@@ -353,6 +377,15 @@ class MainActivity : ComponentActivity() {
                 listener,
                 Looper.getMainLooper()
             )
+            // If no acceptable fix arrives, expose device/provider diagnostics instead
+            // of leaving the user with an indefinite generic waiting message.
+            val timeout = Runnable {
+                if (locationListener === listener && speedSink != null) {
+                    speedSink?.invoke(0f, false, gpsDiagnosticStatus())
+                }
+            }
+            gpsSignalTimeoutTask = timeout
+            mainHandler.postDelayed(timeout, 15000L)
         } catch (_: SecurityException) {
             clearGpsStale()
             speedSink?.invoke(0f, false, "مجوز مکان‌یابی دقیق کافی نیست")
@@ -364,6 +397,7 @@ class MainActivity : ComponentActivity() {
 
     private fun stopGps() {
         clearGpsStale()
+        clearGpsSignalTimeout()
         previousGpsLocation = null
         locationListener?.let {
             try { locationManager.removeUpdates(it) } catch (_: SecurityException) { }
