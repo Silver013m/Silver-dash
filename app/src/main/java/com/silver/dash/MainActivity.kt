@@ -73,6 +73,7 @@ class MainActivity : ComponentActivity() {
     private var gpsSignalTimeoutTask: Runnable? = null
     private var previousGpsLocation: Location? = null
     private var filteredGpsSpeedKmh: Float? = null
+    private var movingSpeedSamples = 0
 
     private val permissionRequest =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
@@ -309,42 +310,34 @@ class MainActivity : ComponentActivity() {
     private fun handleGpsLocation(location: Location) {
         val ageNanos = SystemClock.elapsedRealtimeNanos() - location.elapsedRealtimeNanos
         if (ageNanos < 0L || ageNanos > 5_000_000_000L) return
-        if (!location.hasAccuracy() || location.accuracy > 25f) return
+        if (!location.hasAccuracy() || location.accuracy > 20f) return
 
         val previous = previousGpsLocation
-        // Ignore duplicate/out-of-order samples (the fused and native providers run together).
         if (previous != null && location.elapsedRealtimeNanos <= previous.elapsedRealtimeNanos) return
-
-        val elapsedSeconds = if (previous != null) {
-            (location.elapsedRealtimeNanos - previous.elapsedRealtimeNanos) / 1_000_000_000f
-        } else 0f
-        val distanceMeters = if (previous != null && elapsedSeconds in 0.7f..4f) {
-            previous.distanceTo(location)
-        } else null
-
-        // Prefer the receiver's Doppler speed only when its reported uncertainty is useful.
-        val receiverSpeed = if (location.hasSpeed() &&
-            location.speed.isFinite() &&
-            (!location.hasSpeedAccuracy() || location.speedAccuracyMetersPerSecond <= 1.5f)
-        ) location.speed * 3.6f else null
-
-        // Position-delta speed is a fallback; discard movement smaller than GPS position noise.
-        val positionSpeed = if (distanceMeters != null && previous != null) {
-            val noiseFloor = maxOf(2.5f, (previous.accuracy + location.accuracy) * 0.35f)
-            if (distanceMeters >= noiseFloor) distanceMeters / elapsedSeconds * 3.6f else null
-        } else null
-
         previousGpsLocation = location
-        val rawSpeed = receiverSpeed ?: positionSpeed ?: filteredGpsSpeedKmh ?: 0f
-        if (!rawSpeed.isFinite() || rawSpeed < 0f || rawSpeed > 240f) return
 
-        // Smooth short GPS spikes without making the needle sluggish.
-        val prior = filteredGpsSpeedKmh
-        val filtered = if (prior == null) rawSpeed else prior + (rawSpeed - prior) * 0.45f
-        filteredGpsSpeedKmh = filtered.coerceIn(0f, 240f)
+        // Never infer vehicle speed from coordinate drift: stationary GPS fixes wander.
+        // Use receiver Doppler speed only when its uncertainty is sufficiently low.
+        val speedAccuracy = if (location.hasSpeedAccuracy()) location.speedAccuracyMetersPerSecond else Float.POSITIVE_INFINITY
+        val candidate = if (location.hasSpeed() && location.speed.isFinite() && speedAccuracy <= 0.8f) location.speed * 3.6f else null
 
+        val outputSpeed = when {
+            candidate == null -> { movingSpeedSamples = 0; 0f }
+            candidate <= 2.5f -> { movingSpeedSamples = 0; filteredGpsSpeedKmh = 0f; 0f }
+            else -> {
+                movingSpeedSamples += 1
+                if (movingSpeedSamples < 2) filteredGpsSpeedKmh ?: 0f
+                else {
+                    val prior = filteredGpsSpeedKmh ?: candidate
+                    (prior + (candidate - prior) * 0.55f).coerceIn(0f, 240f)
+                }
+            }
+        }
+
+        if (!outputSpeed.isFinite() || outputSpeed < 0f || outputSpeed > 240f) return
+        filteredGpsSpeedKmh = outputSpeed
         clearGpsSignalTimeout()
-        speedSink?.invoke(filteredGpsSpeedKmh!!, true, "GPS دقیق فعال")
+        speedSink?.invoke(outputSpeed, true, "GPS دقیق فعال")
         markGpsStale()
     }
 
@@ -361,6 +354,7 @@ class MainActivity : ComponentActivity() {
 
         previousGpsLocation = null
         filteredGpsSpeedKmh = null
+        movingSpeedSamples = 0
         clearGpsSignalTimeout()
         speedSink?.invoke(0f, false, "در حال اتصال به موقعیت‌یاب دقیق…")
 
