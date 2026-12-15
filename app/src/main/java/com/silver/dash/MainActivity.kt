@@ -373,6 +373,26 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            // Use Android's native GPS provider in parallel. This is important on
+            // devices whose vendor firmware does not deliver fused-location callbacks.
+            val nativeGpsListener = object : LocationListener {
+                override fun onLocationChanged(location: Location) {
+                    handleGpsLocation(location)
+                }
+                @Deprecated("Deprecated by Android")
+                override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
+                override fun onProviderEnabled(provider: String) {}
+                override fun onProviderDisabled(provider: String) {}
+            }
+            locationListener = nativeGpsListener
+            locationManager.requestLocationUpdates(
+                LocationManager.GPS_PROVIDER,
+                1000L,
+                0f,
+                nativeGpsListener,
+                Looper.getMainLooper()
+            )
+
             val timeout = Runnable {
                 if (fusedLocationCallback === callback && speedSink != null) {
                     speedSink?.invoke(0f, false, gpsDiagnosticStatus())
